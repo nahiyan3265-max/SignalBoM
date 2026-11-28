@@ -3,7 +3,7 @@
 A small, runnable prototype of SignalBOM: watches your BOM's parts for
 early supply-risk signals using Parallel's Monitor API, and correlates
 multiple weak signals before calling something "high risk" — so a
-single forum post doesn't trigger a false alarm.
+trigger a false alarm.
 
 ## What it does
 
@@ -19,7 +19,29 @@ single forum post doesn't trigger a false alarm.
    - Shows a dashboard of all watched parts, pre-loaded with 4 example
      parts and 6 example signals so you see the feature working
      immediately (`GET /`)
+   - Lets you delete a part (`POST /parts/{id}/delete`) — this removes
+     it locally AND cancels its Parallel Monitor
+     (`client.monitor.cancel`), so monitoring actually stops rather
+     than just disappearing from the dashboard. Cancellation is
+     permanent on Parallel's side; there's a confirm prompt before it
+     runs.
 3. `db.py` stores everything in a local SQLite file (`signalbom.db`).
+
+## About "expiry"
+
+Parallel's Monitor API has **no built-in expiry or TTL** — confirmed
+against https://docs.parallel.ai/api-reference/monitor/cancel-monitor:
+a monitor runs on its `frequency` indefinitely until you explicitly
+call `client.monitor.cancel(monitor_id)`, and cancellation is
+irreversible. There was nothing to "use" from Parallel for this.
+
+What's built instead is `review_by`: an optional date **you** set per
+part (in the CSV, or when adding a part) for when its watch should be
+reviewed. It's a local reminder only — the dashboard flags an overdue
+part in red ("Review by: 2026-11-25 (overdue)") and a banner shows the
+overdue count, but nothing is cancelled automatically when the date
+passes. You decide: renew it (just leave it as is), change the watch
+brief, or delete it.
 
 ## Setup
 
@@ -59,9 +81,10 @@ single forum post doesn't trigger a false alarm.
    ```bash
    python create_monitors.py example_bom.csv
    ```
-   Or make your own CSV with the same three columns
-   (`part_number,description,country` — country is optional, leave it
-   blank if unknown) and point the script at it. Each
+   Or make your own CSV with the same four columns
+   (`part_number,description,country,review_by` — both country and
+   review_by are optional; review_by is a YYYY-MM-DD reminder date, see
+   "About expiry" below) and point the script at it. Each
    monitor runs once immediately, then on the schedule you set
    (`MONITOR_FREQUENCY` in `.env`, default `1d`).
 
@@ -73,7 +96,8 @@ single forum post doesn't trigger a false alarm.
 | `.env.example` | Copy to `.env` — API key, webhook URL, escalation threshold |
 | `db.py` | SQLite storage, the stub signals, and the country-weighted risk-correlation logic |
 | `create_monitors.py` | Creates one Parallel Monitor per part in a CSV BOM |
-| `example_bom.csv` | A sample 4-part BOM to try the script with |
+| `example_bom.csv` | A small 4-part BOM to try the script with |
+| `example_bom_larger.csv` | A 10-part BOM with a wider mix of supplier countries (USA, UK, China, Taiwan, Japan, France) — use this one if you want more rows to watch |
 | `webhook_server.py` | Always-running service: receives signals, serves the dashboard |
 
 ## How the risk correlation works

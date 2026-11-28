@@ -7,9 +7,13 @@ Usage:
 
     python create_monitors.py bom.csv
 
-bom.csv must have columns: part_number,description,country
-(country is optional — leave it blank if you don't know the
-manufacturer's primary location; see example_bom.csv for the format).
+bom.csv must have columns: part_number,description,country,review_by
+(country and review_by are both optional — leave either blank; see
+example_bom.csv for the format). `review_by` is a YYYY-MM-DD date for
+when YOU want to re-check this watch — Parallel's monitors have no
+built-in expiry (see db.py's module docstring), so this is purely a
+local reminder flagged on the dashboard, not something enforced by
+Parallel's API.
 
 Run this once per BOM. Re-running it for the same part_number is safe
 — it replaces that part's monitor rather than creating a duplicate.
@@ -77,12 +81,13 @@ def main() -> None:
         rows = list(reader)
 
     if not rows:
-        raise SystemExit(f"No rows found in {bom_path}. Expected columns: part_number,description,country")
+        raise SystemExit(f"No rows found in {bom_path}. Expected columns: part_number,description,country,review_by")
 
     for row in rows:
         part_number = row["part_number"].strip()
         description = row.get("description", "").strip()
         country = (row.get("country") or "").strip()
+        review_by = (row.get("review_by") or "").strip() or None
         part_id = f"part-{uuid.uuid5(uuid.NAMESPACE_DNS, part_number)}"
 
         monitor = client.monitor.create(
@@ -96,9 +101,21 @@ def main() -> None:
             metadata={"product": "signalbom", "part_number": part_number, "part_id": part_id, "country": country},
         )
 
-        add_part(part_id, part_number, description, monitor_id=monitor.monitor_id, country=country or None)
-        country_note = f", country={country}" if country else ""
-        print(f"Watching {part_number}{country_note}: monitor {monitor.monitor_id} ({monitor.status})")
+        add_part(
+            part_id,
+            part_number,
+            description,
+            monitor_id=monitor.monitor_id,
+            country=country or None,
+            review_by=review_by,
+        )
+        extras = []
+        if country:
+            extras.append(f"country={country}")
+        if review_by:
+            extras.append(f"review_by={review_by}")
+        extra_note = f" ({', '.join(extras)})" if extras else ""
+        print(f"Watching {part_number}{extra_note}: monitor {monitor.monitor_id} ({monitor.status})")
 
     print(f"\nCreated/updated {len(rows)} monitor(s). Keep webhook_server.py running to receive alerts.")
 

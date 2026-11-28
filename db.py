@@ -13,6 +13,16 @@ concentrated (memory, power semiconductors and a few legacy chip
 families tied to specific regions). A country multiplier nudges the
 score — it never gates risk by country alone, since that would just
 move the "cry wolf" problem from weak signals to geography.
+
+IMPORTANT, on "expiry": Parallel's Monitor API has no built-in expiry
+or TTL — a monitor runs on its `frequency` indefinitely until you call
+`client.monitor.cancel(monitor_id)` (confirmed against
+https://docs.parallel.ai/api-reference/monitor/cancel-monitor). There
+is nothing to "use" from Parallel for expiry. What's implemented here
+instead is `review_by`: a date YOU set per part for when its watch
+should be reviewed/renewed — a feature of this app, not a Parallel
+concept. A background job or the dashboard can flag parts whose
+`review_by` date has passed.
 """
 import sqlite3
 import os
@@ -63,6 +73,7 @@ def init_db() -> None:
             description TEXT NOT NULL,
             monitor_id TEXT,
             country TEXT,
+            review_by TEXT,
             false_alarm INTEGER NOT NULL DEFAULT 0
         )
         """
@@ -85,11 +96,13 @@ def init_db() -> None:
     )
     conn.commit()
 
-    # Migration for databases created before the `country` column existed.
+    # Migrations for databases created before these columns existed.
     existing_cols = [row["name"] for row in conn.execute("PRAGMA table_info(parts)").fetchall()]
     if "country" not in existing_cols:
         conn.execute("ALTER TABLE parts ADD COLUMN country TEXT")
-        conn.commit()
+    if "review_by" not in existing_cols:
+        conn.execute("ALTER TABLE parts ADD COLUMN review_by TEXT")
+    conn.commit()
 
     existing = conn.execute("SELECT COUNT(*) AS n FROM parts").fetchone()["n"]
     if existing == 0:
@@ -103,20 +116,21 @@ def _seed_stub_data(conn: sqlite3.Connection) -> None:
     immediately, before any real Parallel Monitor run completes."""
     now = datetime.now(timezone.utc)
 
-    # (id, part_number, description, country) — country is the
-    # manufacturer/supplier's primary fabrication location, used only to
-    # look up a risk multiplier. Leave it empty/None for "no data", which
-    # falls back to the neutral default multiplier.
+    # (id, part_number, description, country, review_by) — country is
+    # the manufacturer/supplier's primary fabrication location, used
+    # only to look up a risk multiplier. review_by is a YOUR-OWN renewal
+    # date (not from Parallel — see module docstring); leave either
+    # field empty/None for "no data".
     parts = [
-        ("p1", "STM32F103RBT6", "Microcontroller, 32-bit ARM Cortex-M3", "france"),
-        ("p2", "EVE-21700-50E", "21700 Li-ion cell, 5000mAh", "china"),
-        ("p3", "TPS54331DR", "Buck converter IC, 3A", "taiwan"),
-        ("p4", "GRM188R71H104KA93D", "MLCC capacitor, 0.1uF, X7R", "japan"),
+        ("p1", "STM32F103RBT6", "Microcontroller, 32-bit ARM Cortex-M3", "france", now + timedelta(days=90)),
+        ("p2", "EVE-21700-50E", "21700 Li-ion cell, 5000mAh", "china", now + timedelta(days=14)),
+        ("p3", "TPS54331DR", "Buck converter IC, 3A", "taiwan", now - timedelta(days=3)),  # overdue, on purpose
+        ("p4", "GRM188R71H104KA93D", "MLCC capacitor, 0.1uF, X7R", "japan", now + timedelta(days=30)),
     ]
-    for part_id, part_number, description, country in parts:
+    for part_id, part_number, description, country, review_by in parts:
         conn.execute(
-            "INSERT INTO parts (id, part_number, description, monitor_id, country, false_alarm) VALUES (?, ?, ?, NULL, ?, 0)",
-            (part_id, part_number, description, country),
+            "INSERT INTO parts (id, part_number, description, monitor_id, country, review_by, false_alarm) VALUES (?, ?, ?, NULL, ?, ?, 0)",
+            (part_id, part_number, description, country, review_by.isoformat()),
         )
 
     stub_signals = [
@@ -150,9 +164,22 @@ def list_parts() -> list[dict]:
         part["risk"], part["risk_explanation"] = compute_risk(
             part["signals"], bool(part["false_alarm"]), part.get("country")
         )
+        part["review_overdue"] = is_review_overdue(part.get("review_by"))
         parts.append(part)
     conn.close()
     return parts
+
+
+def is_review_overdue(review_by: Optional[str]) -> bool:
+    if not review_by:
+        return False
+    try:
+        review_date = datetime.fromisoformat(review_by)
+    except ValueError:
+        return False
+    if review_date.tzinfo is None:
+        review_date = review_date.replace(tzinfo=timezone.utc)
+    return review_date < datetime.now(timezone.utc)
 
 
 def country_multiplier(country: Optional[str]) -> float:
@@ -253,14 +280,33 @@ def add_part(
     description: str,
     monitor_id: Optional[str] = None,
     country: Optional[str] = None,
+    review_by: Optional[str] = None,
 ) -> None:
     conn = get_connection()
     conn.execute(
-        "INSERT OR REPLACE INTO parts (id, part_number, description, monitor_id, country, false_alarm) VALUES (?, ?, ?, ?, ?, 0)",
-        (part_id, part_number, description, monitor_id, country),
+        "INSERT OR REPLACE INTO parts (id, part_number, description, monitor_id, country, review_by, false_alarm) VALUES (?, ?, ?, ?, ?, ?, 0)",
+        (part_id, part_number, description, monitor_id, country, review_by),
     )
     conn.commit()
     conn.close()
+
+
+def delete_part(part_id: str) -> Optional[str]:
+    """Deletes a part and its signals from the local database.
+
+    Returns the part's monitor_id (if it had one) so the caller can
+    cancel the matching Parallel Monitor — this function only touches
+    the local database; it does NOT call Parallel's API itself, since
+    db.py has no API key or network access by design.
+    """
+    conn = get_connection()
+    row = conn.execute("SELECT monitor_id FROM parts WHERE id = ?", (part_id,)).fetchone()
+    monitor_id = row["monitor_id"] if row else None
+    conn.execute("DELETE FROM signals WHERE part_id = ?", (part_id,))
+    conn.execute("DELETE FROM parts WHERE id = ?", (part_id,))
+    conn.commit()
+    conn.close()
+    return monitor_id
 
 
 def get_part_by_monitor_id(monitor_id: str) -> Optional[dict]:
